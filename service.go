@@ -1,9 +1,14 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"sync"
+	"time"
 )
+
+const DefaultTaskTimeout = 5 * time.Second
 
 type Service struct {
 	tasks     map[int]*Task
@@ -11,18 +16,32 @@ type Service struct {
 	processor Processor
 	mu        sync.RWMutex
 
-	queue   chan int
-	wg      sync.WaitGroup
-	stopped bool
+	queue       chan int
+	wg          sync.WaitGroup
+	stopped     bool
+	taskTimeout time.Duration
+
+	baseCtx    context.Context
+	baseCancel context.CancelFunc
 }
 
 func NewService(p Processor) *Service {
+	baseCtx, baseCancel := context.WithCancel(context.Background())
 	return &Service{
-		tasks:     make(map[int]*Task),
-		nextID:    1,
-		processor: p,
-		queue:     make(chan int, 10),
+		tasks:       make(map[int]*Task),
+		nextID:      1,
+		processor:   p,
+		queue:       make(chan int, 10),
+		taskTimeout: DefaultTaskTimeout,
+		baseCtx:     baseCtx,
+		baseCancel:  baseCancel,
 	}
+}
+
+func (s *Service) SetTaskTimeout(d time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.taskTimeout = d
 }
 
 func (s *Service) Create(password string) (*Task, error) {
@@ -54,7 +73,7 @@ func (s *Service) Get(id int) (*Task, error) {
 	return &cp, nil
 }
 
-func (s *Service) process(id int, from Status) error {
+func (s *Service) process(ctx context.Context, id int, from Status) error {
 	s.mu.Lock()
 	t, ok := s.tasks[id]
 	if !ok {
@@ -65,25 +84,50 @@ func (s *Service) process(id int, from Status) error {
 		s.mu.Unlock()
 		return fmt.Errorf("%w: cannot process task in status %q", ErrInvalidTransition, t.Status)
 	}
+	if err := ctx.Err(); err != nil {
+		if errors.Is(err, context.Canceled) {
+			t.Status = StatusCanceled
+		} else {
+			t.Status = StatusFailed
+		}
+		t.Error = err.Error()
+		s.mu.Unlock()
+		return err
+	}
 	t.Status = StatusProcessing
 	password := t.Password
 	s.mu.Unlock()
 
-	result, err := s.processor.Process(password)
+	result, err := s.processor.Process(ctx, password)
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err != nil {
-		t.Status = StatusPending
+		switch {
+		case errors.Is(err, context.Canceled):
+			t.Status = StatusCanceled
+			t.Error = err.Error()
+		case errors.Is(err, context.DeadlineExceeded):
+			t.Status = StatusFailed
+			t.Error = err.Error()
+		default:
+			t.Status = StatusPending
+			t.Error = err.Error()
+		}
 		return err
 	}
 	t.Result = &result
 	t.Status = StatusCompleted
+	t.Error = ""
 	return nil
 }
 
 func (s *Service) Process(id int) error {
-	return s.process(id, StatusPending)
+	return s.ProcessContext(context.Background(), id)
+}
+
+func (s *Service) ProcessContext(ctx context.Context, id int) error {
+	return s.process(ctx, id, StatusPending)
 }
 
 func (s *Service) Start(workers int) {
@@ -93,7 +137,13 @@ func (s *Service) Start(workers int) {
 		go func() {
 			defer s.wg.Done()
 			for id := range s.queue {
-				_ = s.process(id, StatusQueued)
+				s.mu.RLock()
+				timeout := s.taskTimeout
+				s.mu.RUnlock()
+
+				taskCtx, cancel := context.WithTimeout(s.baseCtx, timeout)
+				_ = s.process(taskCtx, id, StatusQueued)
+				cancel()
 			}
 		}()
 	}
@@ -125,16 +175,31 @@ func (s *Service) Submit(id int) error {
 	}
 }
 
-func (s *Service) Stop() {
+func (s *Service) Shutdown(ctx context.Context) error {
 	s.mu.Lock()
-	if s.stopped {
-		s.mu.Unlock()
-		return
+	if !s.stopped {
+		s.stopped = true
+		close(s.queue)
 	}
-	s.stopped = true
-
-	close(s.queue)
 	s.mu.Unlock()
 
-	s.wg.Wait()
+	done := make(chan struct{})
+	go func() {
+		s.wg.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+		s.baseCancel()
+		return nil
+	case <-ctx.Done():
+		s.baseCancel()
+		<-done
+		return ctx.Err()
+	}
+}
+
+func (s *Service) Stop() {
+	_ = s.Shutdown(context.Background())
 }

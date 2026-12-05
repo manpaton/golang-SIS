@@ -1,16 +1,21 @@
 package main
 
 import (
+	"context"
 	"unicode"
 )
 
 type Processor interface {
-	Process(password string) (Result, error)
+	Process(ctx context.Context, password string) (Result, error)
 }
 
 type PasswordProcessor struct{}
 
-func (p PasswordProcessor) Process(password string) (Result, error) {
+func (p PasswordProcessor) Process(ctx context.Context, password string) (Result, error) {
+	if err := ctx.Err(); err != nil {
+		return Result{}, err
+	}
+
 	if err := ValidatePassword(password); err != nil {
 		return Result{}, err
 	}
@@ -18,6 +23,9 @@ func (p PasswordProcessor) Process(password string) (Result, error) {
 	r := Result{Length: len([]rune(password))}
 
 	for _, ch := range password {
+		if err := ctx.Err(); err != nil {
+			return Result{}, err
+		}
 		switch {
 		case unicode.IsDigit(ch):
 			r.HasDigit = true

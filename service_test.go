@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"sync"
 	"testing"
@@ -186,13 +187,20 @@ type blockingProcessor struct {
 	release chan struct{}
 }
 
-func (b *blockingProcessor) Process(password string) (Result, error) {
+func (b *blockingProcessor) Process(ctx context.Context, password string) (Result, error) {
 	if err := ValidatePassword(password); err != nil {
 		return Result{}, err
 	}
-	b.started <- struct{}{}
-	<-b.release
-	return Result{Length: len([]rune(password))}, nil
+	select {
+	case b.started <- struct{}{}:
+	default:
+	}
+	select {
+	case <-b.release:
+		return Result{Length: len([]rune(password))}, nil
+	case <-ctx.Done():
+		return Result{}, ctx.Err()
+	}
 }
 
 func TestConcurrentOverlapAndInvalidSubmit(t *testing.T) {
@@ -247,7 +255,6 @@ func TestConcurrentOverlapAndInvalidSubmit(t *testing.T) {
 	}
 
 	svc.Stop()
-
 }
 
 func TestConcurrent(t *testing.T) {

@@ -1,44 +1,48 @@
 package main
 
 import (
-	"bufio"
-	"fmt"
+	"context"
+	"errors"
+	"log"
+	"net/http"
 	"os"
-	"strings"
+	"os/signal"
+	"syscall"
+	"time"
 )
 
 func main() {
 	svc := NewService(PasswordProcessor{})
-
 	svc.Start(2)
 
-	defer svc.Stop()
-
-	reader := bufio.NewReader(os.Stdin)
-	fmt.Println("CP2: Воркер-пул запущен (2 горутины).")
-
-	for {
-		fmt.Print("Введи пароль (или q для выхода): ")
-		line, _ := reader.ReadString('\n')
-		password := strings.TrimRight(line, "\r\n")
-
-		if password == "q" {
-			fmt.Println("\nОстановка сервиса. Ждем завершения фоновых задач...")
-			break
-		}
-
-		task, err := svc.Create(password)
-		if err != nil {
-			fmt.Println("ошибка:", err)
-			continue
-		}
-
-		if err := svc.Submit(task.ID); err != nil {
-			fmt.Println("ошибка очереди:", err)
-			continue
-		}
-
-		task, _ = svc.Get(task.ID)
-		fmt.Printf("-> Задача %d отправлена на конвейер. Текущий статус: %s\n", task.ID, task.Status)
+	srv := &http.Server{
+		Addr:    ":8080",
+		Handler: NewHTTPHandler(svc),
 	}
+
+	stop := make(chan os.Signal, 1)
+	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
+
+	go func() {
+		log.Println("HTTP server started on :8080")
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Fatalf("server error: %v", err)
+		}
+	}()
+
+	<-stop
+	log.Println("Shutdown signal received...")
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		log.Printf("HTTP server shutdown error: %v", err)
+	}
+
+	if err := svc.Shutdown(shutdownCtx); err != nil {
+		log.Printf("Worker pool shutdown error: %v", err)
+	}
+
+	log.Println("Application stopped cleanly.")
 }
